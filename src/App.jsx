@@ -1,11 +1,20 @@
 import { useState, useMemo } from "react";
 
+/* ──────────────────────────────────────────────────
+   ACTUAL MONTHLY DATA FROM PINNACLE SPREADSHEET
+   FY2025: Jul 2024 – Jun 2025
+   Months 0-6 (Jul-Jan) = ACTUALS
+   Months 7-11 (Feb-Jun) = FORECAST
+   ────────────────────────────────────────────────── */
+const ACTUAL_RENEWALS = [131874, 41917, 191910, 105545, 91275, 211010, 107299, 270491, 214419, 119408, 193500, 847475];
+const ACTUAL_NEW_BIZ = [23571, 12622, 6029, 5382, 20188, 24830, 18327]; // Jul-Jan actuals only
+const ACTUALS_COUNT = 7;
+const OPENING_BOOK = 1746856;
+
 const DEFAULTS = {
-  baseBook: 1746856,
-  commissionMargin: 13.46,
-  premiumFundingMargin: 10.32,
+  commissionRate: 13.46,
+  pfRate: 10.32,
   annualChurnRate: 1.0,
-  avgPremiumPerPolicy: 5684,
   feeIncomeMonth: 0,
   newBizMonth: 30000,
   newBizGrowthRate: 0,
@@ -121,56 +130,74 @@ function WaterfallChart({ items }) {
   );
 }
 
+/* ──────────────────────────────────────────────────
+   COMPUTE ENGINE - Matches actual spreadsheet logic
+
+   Income = Commission + PF Income + Fees
+   Commission = Net Premium x Commission Rate
+   PF Income = Commission x PF Rate (NOT on premium!)
+   Net Premium = GWP - Churn
+   GWP = Renewal Premium + New Business
+   ────────────────────────────────────────────────── */
 function compute(s) {
-  const combinedMargin = (s.commissionMargin + s.premiumFundingMargin) / 100;
+  const commRate = s.commissionRate / 100;
+  const pfRate = s.pfRate / 100;
   const monthlyChurn = s.annualChurnRate / 100 / 12;
 
-  let book = s.baseBook;
-  let totalIncome = 0;
-  let totalNewBiz = 0;
-  let totalChurn = 0;
-  let totalPremium = 0;
-  let totalPolicies = 0;
+  let totalIncome = 0, totalNewBiz = 0, totalGWP = 0, totalNetPrem = 0, totalChurnAmt = 0;
+  let totalCommission = 0, totalPF = 0;
   const months = [];
+  let book = OPENING_BOOK;
 
   for (let m = 0; m < 12; m++) {
-    const newBiz = s.newBizMonth * Math.pow(1 + s.newBizGrowthRate / 100, m);
-    const churn = book * monthlyChurn;
-    const renewals = book - churn;
-    const gwp = renewals + newBiz;
-    const netPrem = gwp - (gwp * monthlyChurn);
-    const income = netPrem * combinedMargin + s.feeIncomeMonth;
-    const policies = gwp / s.avgPremiumPerPolicy;
+    const renewal = ACTUAL_RENEWALS[m];
+
+    let newBiz;
+    if (m < ACTUALS_COUNT) {
+      newBiz = ACTUAL_NEW_BIZ[m];
+    } else {
+      const forecastIdx = m - ACTUALS_COUNT;
+      newBiz = s.newBizMonth * Math.pow(1 + s.newBizGrowthRate / 100, forecastIdx);
+    }
+
+    const gwp = renewal + newBiz;
+    const churnAmt = gwp * monthlyChurn;
+    const netPrem = gwp - churnAmt;
+    const commission = netPrem * commRate;
+    const pfIncome = commission * pfRate;
+    const feeIncome = s.feeIncomeMonth;
+    const income = commission + pfIncome + feeIncome;
 
     totalNewBiz += newBiz;
-    totalChurn += churn;
+    totalGWP += gwp;
+    totalChurnAmt += churnAmt;
+    totalNetPrem += netPrem;
+    totalCommission += commission;
+    totalPF += pfIncome;
     totalIncome += income;
-    totalPremium += netPrem;
-    totalPolicies += policies;
 
-    months.push({ newBiz, churn, renewals, gwp, netPrem, income, policies });
-    book = book - churn + newBiz;
+    // Book tracking (separate from P&L churn)
+    const bookChurn = book * monthlyChurn;
+    book = book + newBiz - bookChurn;
+
+    months.push({ renewal, newBiz, gwp, churnAmt, netPrem, commission, pfIncome, income });
   }
 
   const closingBook = book;
-  const bookGrowth = (closingBook - s.baseBook) / s.baseBook;
+  const bookGrowth = (closingBook - OPENING_BOOK) / OPENING_BOOK;
 
-  // Wages
-  let totalWages = 0;
-  const melAnnual = s.melSalary;
-  const ashikAnnual = s.ashikSalary;
-  const paulAnnual = s.paulSalary;
-  totalWages += melAnnual + ashikAnnual + paulAnnual;
+  // Effective margin on net premium (commission + PF combined)
+  const effectiveMargin = totalNetPrem > 0 ? totalIncome / totalNetPrem : 0;
 
-  const claimsMonths = Math.max(0, 13 - s.claimsStartMonth);
-  totalWages += (s.claimsPersonSalary / 12) * claimsMonths;
-
-  const adminMonths = Math.max(0, 13 - s.adminStartMonth);
-  totalWages += (s.adminSalary / 12) * adminMonths;
-
-  const vaMonths = Math.min(s.vaEndMonth, 12);
-  const totalVA = s.vaMonthly * vaMonths;
-  totalWages += totalVA;
+  // Wages - computed month by month to match staggered starts
+  let totalWages = 0, totalVA = 0;
+  for (let m = 0; m < 12; m++) {
+    let mWage = (s.melSalary + s.ashikSalary + s.paulSalary) / 12;
+    if (m + 1 >= s.claimsStartMonth) mWage += s.claimsPersonSalary / 12;
+    if (m + 1 >= s.adminStartMonth) mWage += s.adminSalary / 12;
+    if (m + 1 <= s.vaEndMonth) { mWage += s.vaMonthly; totalVA += s.vaMonthly; }
+    totalWages += mWage;
+  }
 
   const superableWages = totalWages - totalVA;
   const superAmount = superableWages * (s.superRate / 100);
@@ -186,27 +213,27 @@ function compute(s) {
   const totalOwnerIncome = s.melSalary + (s.melSalary * s.superRate / 100) + netProfit;
 
   const avgMonthlyExpenses = totalExpenses / 12;
-  const breakEvenPremiumMonth = combinedMargin > 0 ? avgMonthlyExpenses / combinedMargin : 0;
-  const breakEvenPremiumYear = breakEvenPremiumMonth * 12;
+  const breakEvenPremiumMonth = effectiveMargin > 0 ? avgMonthlyExpenses / effectiveMargin : 0;
 
   const peoplePctIncome = totalIncome > 0 ? totalPeopleCost / totalIncome : 0;
   const overheadPctIncome = totalIncome > 0 ? totalOverheads / totalIncome : 0;
 
+  const claimsMonths = Math.max(0, 13 - s.claimsStartMonth);
+  const adminMonths = Math.max(0, 13 - s.adminStartMonth);
+  const vaMonths = Math.min(s.vaEndMonth, 12);
   const fteCount = 3 + (claimsMonths > 0 ? 1 : 0) + (adminMonths > 0 ? 1 : 0);
   const incomePerFTE = totalIncome / fteCount;
 
-  const avgRevenuePerPolicy = totalPolicies > 0 ? totalIncome / totalPolicies : 0;
-
   return {
-    combinedMargin, monthlyChurn,
-    totalIncome, totalNewBiz, totalChurn, totalPremium, totalPolicies,
+    totalIncome, totalNewBiz, totalGWP, totalNetPrem, totalChurnAmt,
+    totalCommission, totalPF, effectiveMargin,
     closingBook, bookGrowth,
     totalWages, superAmount, totalPeopleCost, totalVA,
     totalOverheads, totalRent, totalExpenses,
     netProfit, netMargin, totalOwnerIncome,
-    avgMonthlyExpenses, breakEvenPremiumMonth, breakEvenPremiumYear,
+    avgMonthlyExpenses, breakEvenPremiumMonth,
     peoplePctIncome, overheadPctIncome,
-    fteCount, incomePerFTE, avgRevenuePerPolicy,
+    fteCount, incomePerFTE,
     claimsMonths, adminMonths, vaMonths,
     months,
   };
@@ -231,9 +258,9 @@ export default function App() {
   ];
 
   const waterfall = [
-    { label: "New\nBiz", value: (scenario.totalNewBiz - base.totalNewBiz) * scenario.combinedMargin },
-    { label: "Comm\nRate", value: (scenario.combinedMargin - base.combinedMargin) * scenario.totalPremium },
-    { label: "Churn", value: (base.totalChurn - scenario.totalChurn) * scenario.combinedMargin },
+    { label: "New\nBiz", value: scenario.months.reduce((s, m, i) => s + (i >= ACTUALS_COUNT ? m.income : 0), 0) - base.months.reduce((s, m, i) => s + (i >= ACTUALS_COUNT ? m.income : 0), 0) },
+    { label: "Comm\nRate", value: (scenario.effectiveMargin - base.effectiveMargin) * base.totalNetPrem },
+    { label: "Churn", value: (base.totalChurnAmt - scenario.totalChurnAmt) * scenario.effectiveMargin },
     { label: "People", value: -(scenario.totalPeopleCost - base.totalPeopleCost) },
     { label: "Over-\nheads", value: -(scenario.totalOverheads - base.totalOverheads) },
     { label: "NET\nIMPACT", value: profitDelta, total: true },
@@ -244,14 +271,18 @@ export default function App() {
   if (scenario.peoplePctIncome <= 0.7) insights.push({ text: "People costs at " + pct(scenario.peoplePctIncome) + " of income - healthy ratio, room to invest in growth", type: "positive" });
   if (scenario.netProfit < 0) insights.push({ text: "Business is loss-making at " + fmt(scenario.netProfit) + " - focus on new business volume or cost reduction", type: "risk" });
   if (scenario.netProfit > 0 && base.netProfit < 0) insights.push({ text: "This scenario moves the business to profitability - " + fmt(scenario.netProfit) + " net profit", type: "positive" });
-  if (v.newBizMonth > DEFAULTS.newBizMonth) insights.push({ text: "Each additional $10k/month new biz adds ~" + fmt(10000 * 12 * scenario.combinedMargin) + "/yr to income at current margins", type: "positive" });
+  if (v.newBizMonth > DEFAULTS.newBizMonth) insights.push({ text: "Each additional $10k/month new biz adds ~" + fmt(10000 * 12 * scenario.effectiveMargin) + "/yr to income at current margins", type: "positive" });
   if (scenario.bookGrowth > 0.15) insights.push({ text: "Strong book growth at " + pct(scenario.bookGrowth) + " - the compounding effect will accelerate income next FY", type: "positive" });
-  if (v.commissionMargin > DEFAULTS.commissionMargin) insights.push({ text: "Commission margin increase of " + (v.commissionMargin - DEFAULTS.commissionMargin).toFixed(1) + "pp flows through entire book - high leverage move", type: "positive" });
+  if (v.commissionRate > DEFAULTS.commissionRate) insights.push({ text: "Commission rate increase of " + (v.commissionRate - DEFAULTS.commissionRate).toFixed(1) + "pp flows through entire book - high leverage move", type: "positive" });
   if (v.annualChurnRate > 3) insights.push({ text: "Churn at " + v.annualChurnRate + "% is eroding the book - retention should be a priority", type: "risk" });
-  const breakEvenNewBiz = (base.totalExpenses / 12 - (base.baseBook * (1 - base.monthlyChurn) * base.combinedMargin)) / base.combinedMargin;
-  if (v.newBizMonth < breakEvenNewBiz && scenario.netProfit < 0) insights.push({ text: "Need ~" + fmtK(breakEvenNewBiz) + "/month new business to break even at current cost structure", type: "opportunity" });
   if (scenario.totalOwnerIncome < 100000) insights.push({ text: "Mel's total owner income is only " + fmt(scenario.totalOwnerIncome) + " - below market for a principal broker", type: "risk" });
+  if (v.newBizMonth < 30000 && scenario.netProfit < 0) {
+    const neededNewBiz = (scenario.totalExpenses - (ACTUAL_RENEWALS.reduce((a,b)=>a+b,0) + ACTUAL_NEW_BIZ.reduce((a,b)=>a+b,0)) * scenario.effectiveMargin) / (5 * scenario.effectiveMargin);
+    if (neededNewBiz > 0) insights.push({ text: "Need ~" + fmtK(neededNewBiz) + "/month new business (forecast months) to break even at current cost structure", type: "opportunity" });
+  }
   if (insights.length === 0) insights.push({ text: "Adjust the levers to explore different scenarios", type: "neutral" });
+
+  const effectiveMarginPct = (v.commissionRate * (1 + v.pfRate / 100)).toFixed(2);
 
   return (
     <div style={{ fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif", background: "#f8fafc", minHeight: "100vh" }}>
@@ -334,27 +365,28 @@ export default function App() {
 
             {tab === "book" && (
               <>
-                <Card title="Book & Margins" color="#0ea5e9">
-                  <Slider label="Opening book (base premium)" value={v.baseBook} onChange={set("baseBook")} min={1000000} max={3000000} step={50000} format="dollarK" />
-                  <Slider label="Commission margin" value={v.commissionMargin} onChange={set("commissionMargin")} min={8} max={20} step={0.25} format="pct" />
-                  <Slider label="Premium funding margin" value={v.premiumFundingMargin} onChange={set("premiumFundingMargin")} min={5} max={15} step={0.25} format="pct" />
+                <Card title="Commission & Margins" color="#0ea5e9">
+                  <Slider label="Commission rate (on net premium)" value={v.commissionRate} onChange={set("commissionRate")} min={8} max={20} step={0.25} format="pct" />
+                  <Slider label="Premium funding rate (on commission)" value={v.pfRate} onChange={set("pfRate")} min={0} max={20} step={0.25} format="pct" />
                   <div style={{ fontSize: 12, color: "#64748b", borderTop: "1px solid #f1f5f9", marginTop: 4, paddingTop: 6 }}>
-                    Combined margin: <strong>{(v.commissionMargin + v.premiumFundingMargin).toFixed(1)}%</strong> | Closing book: <strong>{fmtK(scenario.closingBook)}</strong>
+                    Commission: <strong>{v.commissionRate}%</strong> | PF on commission: <strong>{v.pfRate}%</strong> | Effective margin: <strong>{effectiveMarginPct}%</strong>
                   </div>
                 </Card>
-                <Card title="New Business" color="#8b5cf6">
-                  <Slider label="New business / month" value={v.newBizMonth} onChange={set("newBizMonth")} min={0} max={80000} step={5000} format="dollarK" />
+                <Card title="New Business (Forecast: Feb-Jun)" color="#8b5cf6">
+                  <div style={{ fontSize: 11, color: "#94a3b8", marginBottom: 10, padding: "6px 10px", background: "#f8fafc", borderRadius: 6, lineHeight: 1.4 }}>
+                    Jul-Jan actual new biz is locked from the spreadsheet. These sliders adjust the Feb-Jun forecast months only.
+                  </div>
+                  <Slider label="New business / month (forecast)" value={v.newBizMonth} onChange={set("newBizMonth")} min={0} max={80000} step={5000} format="dollarK" />
                   <Slider label="Monthly growth rate" value={v.newBizGrowthRate} onChange={set("newBizGrowthRate")} min={0} max={10} step={0.5} format="pct" />
                   <div style={{ fontSize: 12, color: "#64748b", borderTop: "1px solid #f1f5f9", marginTop: 4, paddingTop: 6 }}>
                     FY new business: <strong>{fmtK(scenario.totalNewBiz)}</strong> | Book growth: <strong>{pct(scenario.bookGrowth)}</strong>
                   </div>
                 </Card>
-                <Card title="Retention" color="#f59e0b">
+                <Card title="Retention & Fees" color="#f59e0b">
                   <Slider label="Annual churn rate" value={v.annualChurnRate} onChange={set("annualChurnRate")} min={0} max={10} step={0.5} format="pct" />
-                  <Slider label="Avg premium per policy" value={v.avgPremiumPerPolicy} onChange={set("avgPremiumPerPolicy")} min={2000} max={15000} step={500} format="dollar" />
                   <Slider label="Fee income / month" value={v.feeIncomeMonth} onChange={set("feeIncomeMonth")} min={0} max={5000} step={250} format="dollar" />
                   <div style={{ fontSize: 12, color: "#64748b", borderTop: "1px solid #f1f5f9", marginTop: 4, paddingTop: 6 }}>
-                    FY churn: <strong>{fmtK(scenario.totalChurn)}</strong> | Retention: <strong>{pct(1 - v.annualChurnRate / 100)}</strong>
+                    FY churn (P&L): <strong>{fmt(scenario.totalChurnAmt)}</strong> | Net premium: <strong>{fmtK(scenario.totalNetPrem)}</strong>
                   </div>
                 </Card>
               </>
@@ -420,17 +452,17 @@ export default function App() {
               <DeltaBar label="Overheads" base={base.totalOverheads} scenario={scenario.totalOverheads} max={Math.max(base.totalIncome, base.totalExpenses) * 1.5} />
             </Card>
 
-            <Card title="Book & Income" color="#8b5cf6">
+            <Card title="Income Breakdown" color="#8b5cf6">
               <div className="mix-grid">
-                <Metric small label="Opening Book" value={fmtK(v.baseBook)} />
-                <Metric small label="Closing Book" value={fmtK(scenario.closingBook)} />
-                <Metric small label="Book Growth" value={pct(scenario.bookGrowth)} />
+                <Metric small label="Net Premium" value={fmtK(scenario.totalNetPrem)} />
+                <Metric small label="Commission" value={fmtK(scenario.totalCommission)} />
+                <Metric small label="PF Income" value={fmtK(scenario.totalPF)} />
               </div>
               <div style={{ borderTop: "1px solid #e2e8f0", marginTop: 8, paddingTop: 6 }}>
                 <div className="mix-grid">
-                  <Metric small label="FY New Biz" value={fmtK(scenario.totalNewBiz)} />
-                  <Metric small label="FY Churn" value={fmtK(scenario.totalChurn)} />
-                  <Metric small label="Combined Margin" value={pct(scenario.combinedMargin)} />
+                  <Metric small label="Opening Book" value={fmtK(OPENING_BOOK)} />
+                  <Metric small label="Closing Book" value={fmtK(scenario.closingBook)} />
+                  <Metric small label="Book Growth" value={pct(scenario.bookGrowth)} />
                 </div>
               </div>
             </Card>
@@ -455,7 +487,7 @@ export default function App() {
                 color: scenario.netProfit >= 0 ? "#16a34a" : "#dc2626" }}>
                 {scenario.netProfit >= 0
                   ? fmt(scenario.netProfit) + " annual surplus"
-                  : fmt(Math.abs(scenario.netProfit)) + " annual shortfall - need " + fmtK((Math.abs(scenario.netProfit) / scenario.combinedMargin / 12)) + "/mo more premium"}
+                  : fmt(Math.abs(scenario.netProfit)) + " annual shortfall - need " + fmtK((Math.abs(scenario.netProfit) / scenario.effectiveMargin / 12)) + "/mo more premium"}
               </div>
             </Card>
 
